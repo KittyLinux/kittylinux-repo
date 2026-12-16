@@ -12,8 +12,8 @@ on:
         description: "Re-sign and re-upload the database even if every package version is published"
         type: boolean
         default: false
-      rebuild_kernel:
-        description: "Also rebuild the kernel (1 to 2 hours) even if its version is published"
+      rebuild_separate:
+        description: "Also rebuild the big packages (kernel: 1 to 2 hours) even if their versions are published"
         type: boolean
         default: false
 
@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       publish: ${{ steps.compare.outputs.publish }}
-      kernel: ${{ steps.compare.outputs.kernel }}
+      separate: ${{ steps.compare.outputs.separate }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,7 +44,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HAS_KEY: ${{ secrets.KITTY_SIGNING_KEY != '' }}
           FORCE: ${{ inputs.force || false }}
-          REBUILD_KERNEL: ${{ inputs.rebuild_kernel || false }}
+          REBUILD_SEPARATE: ${{ inputs.rebuild_separate || false }}
         run: |
           if [ "$HAS_KEY" != true ]; then
             echo "::notice::No signing key yet (secret KITTY_SIGNING_KEY). Nothing is published until it's added: see docs/signing.md in KittyLinux/kittylinux."
@@ -57,10 +57,13 @@ jobs:
           src/ci/expected-packages.sh > expected.txt
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | sort > published.txt || true
           missing=$(comm -23 expected.txt published.txt)
-          src/ci/expected-packages.sh --separate > separate.txt
-          if [ -n "$(comm -23 separate.txt published.txt)" ] || [ "$REBUILD_KERNEL" = true ]; then
-            echo "The kernel needs building."
-            echo "kernel=true" >> "$GITHUB_OUTPUT"
+          # Big packages (ci/build-separate.sh): the folders with a version that isn't published yet
+          dirs=$(src/ci/expected-packages.sh --separate-dirs | while read -r d f; do
+                   if [ "$REBUILD_SEPARATE" = true ] || ! grep -qxF "$f" published.txt; then echo "$d"; fi
+                 done | sort -u | tr '\n' ' ')
+          if [ -n "$dirs" ]; then
+            echo "Big packages to build: $dirs"
+            echo "separate=$dirs" >> "$GITHUB_OUTPUT"
             FORCE=true
           fi
           if [ -n "$missing" ] || [ "$FORCE" = true ] || ! grep -qx kittylinux.db published.txt; then
@@ -71,42 +74,49 @@ jobs:
             echo "publish=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # The kernel is too big for the container job below: it needs the runner's big disk (/mnt) and
-  # takes 1 to 2 hours. The packages go to the publish job as an artifact, unsigned.
-  kernel:
-    name: Build the kernel (1-2 hours)
+  # Big packages (the kernel needs the runner's big disk, /mnt, and 1 to 2 hours) are built here,
+  # one fresh container each, and go to the publish job as an artifact, unsigned.
+  separate:
+    name: Build big packages (kernel 1-2 hours)
     needs: check
-    if: needs.check.outputs.kernel == 'true'
+    if: needs.check.outputs.separate != ''
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
       - name: Make room
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo mkdir -p /mnt/kbuild && sudo chmod 777 /mnt/kbuild
+          sudo mkdir -p /mnt/sbuild && sudo chmod 777 /mnt/sbuild
           df -h / /mnt
       - uses: actions/checkout@v4
         with:
           repository: KittyLinux/kittylinux
           path: src
-      - name: Build in a fresh Arch Linux container
+      - name: Build, each in a fresh Arch Linux container
+        env:
+          DIRS: ${{ needs.check.outputs.separate }}
         run: |
-          docker run --rm -e SOURCE_DATE_EPOCH="$(git -C src log -1 --format=%ct)" \
-            -v "$PWD/src:/src" -v /mnt/kbuild:/build archlinux:base-devel /src/ci/build-kernel.sh linux-kitty
+          for d in $DIRS; do
+            echo "::group::$d"
+            docker run --rm -e SOURCE_DATE_EPOCH="$(git -C src log -1 --format=%ct)" \
+              -v "$PWD/src:/src" -v /mnt/sbuild:/build archlinux:base-devel /src/ci/build-separate.sh "$d"
+            echo "::endgroup::"
+          done
+          ls -la /mnt/sbuild/out
       - uses: actions/upload-artifact@v4
         with:
-          name: kernel
-          path: /mnt/kbuild/out/*.pkg.tar.zst
+          name: separate
+          path: /mnt/sbuild/out/*.pkg.tar.zst
           compression-level: 0
           retention-days: 3
 
   publish:
     name: Build, sign, upload
-    needs: [check, kernel]
-    # Runs when the kernel was built or didn't need building (not when its build failed)
+    needs: [check, separate]
+    # Runs when the big packages were built or didn't need building (not when their build failed)
     if: >-
       always() && needs.check.outputs.publish == 'true' &&
-      (needs.kernel.result == 'success' || needs.kernel.result == 'skipped')
+      (needs.separate.result == 'success' || needs.separate.result == 'skipped')
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
@@ -122,9 +132,9 @@ jobs:
           chown -R builder: src
           su builder -c "cd '$PWD/src' && git config --global --add safe.directory '$PWD/src' && ./ci/build-packages.sh"
       - uses: actions/download-artifact@v4
-        if: needs.kernel.result == 'success'
+        if: needs.separate.result == 'success'
         with:
-          name: kernel
+          name: separate
           path: src/out/repo
       - name: Reuse the published files of unchanged versions
         # A version that's already published keeps its exact file (and the kernel isn't rebuilt every
@@ -146,6 +156,9 @@ jobs:
           missing=$(cd out/repo && comm -23 ../../expected.txt <(ls *.pkg.tar.zst | sort))
           [ -z "$missing" ] || { echo "::error::Not built and not published: $missing"; exit 1; }
           echo "Reused $(wc -l < reuse.txt) published packages; new: $(comm -23 expected.txt published.txt | wc -l)"
+      - name: Name sweep over every package
+        working-directory: src
+        run: ./ci/sweep-names.sh out/repo
       - name: Sign and check
         working-directory: src
         env:
