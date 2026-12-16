@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds, signs and publishes the KittyLinux packages to the release "kittylinux" (spec section 13.0).
+# Scripts live in the main repository: KittyLinux/kittylinux ci/.
+name: Publish packages
+
+on:
+  schedule:
+    - cron: "23 * * * *"          # hourly: publishes when a package version changed on main
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild and re-sign even if every package version is published"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write                 # upload to this repository's releases (built-in token)
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  TAG: kittylinux
+
+jobs:
+  check:
+    name: Anything new?
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.compare.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: KittyLinux/kittylinux
+          path: src
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_KEY: ${{ secrets.KITTY_SIGNING_KEY != '' }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          if [ "$HAS_KEY" != true ]; then
+            echo "::notice::No signing key yet (secret KITTY_SIGNING_KEY). Nothing is published until it's added: see docs/signing.md in KittyLinux/kittylinux."
+            echo "publish=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ ! -s src/packages/kittylinux-keyring/kittylinux.asc ]; then
+            echo "::notice::The public key isn't in KittyLinux/kittylinux yet (packages/kittylinux-keyring/kittylinux.asc)."
+            echo "publish=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          src/ci/expected-packages.sh > expected.txt
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | sort > published.txt || true
+          missing=$(comm -23 expected.txt published.txt)
+          if [ -n "$missing" ] || [ "$FORCE" = true ] || ! grep -qx kittylinux.db published.txt; then
+            echo "To publish:"; echo "${missing:-(forced or first run)}"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Every package version is published."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish:
+    name: Build, sign, upload
+    needs: check
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed git github-cli
+      - uses: actions/checkout@v4
+        with:
+          repository: KittyLinux/kittylinux
+          path: src
+      - name: Build (as a normal user, in this fresh container)
+        run: |
+          useradd -m builder
+          chown -R builder: src
+          su builder -c "cd '$PWD/src' && git config --global --add safe.directory '$PWD/src' && ./ci/build-packages.sh"
+      - name: Sign and check
+        working-directory: src
+        env:
+          KITTY_SIGNING_KEY: ${{ secrets.KITTY_SIGNING_KEY }}
+          KITTY_SIGNING_PASSPHRASE: ${{ secrets.KITTY_SIGNING_PASSPHRASE }}
+        run: ./ci/sign-repo.sh
+      - name: Upload (packages first, database last)
+        working-directory: src/out/publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if ! gh release view "$TAG" -R "$R" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$R" --title "KittyLinux packages" --latest=false \
+              --notes "The signed KittyLinux package repository. pacman reads it through kittylinux-mirrorlist; you don't need to download anything here by hand."
+          fi
+          gh release upload "$TAG" -R "$R" --clobber *.pkg.tar.zst *.pkg.tar.zst.sig
+          gh release upload "$TAG" -R "$R" --clobber kittylinux.db kittylinux.db.sig kittylinux.files kittylinux.files.sig
+          # Remove package files the database no longer lists
+          ls > current.txt
+          gh release view "$TAG" -R "$R" --json assets --jq '.assets[].name' | while read -r a; do
+            grep -qxF "$a" current.txt || { echo "Removing old $a"; gh release delete-asset "$TAG" "$a" -R "$R" --yes; }
+          done
+          echo "Published: $(ls *.pkg.tar.zst | wc -l) packages"
