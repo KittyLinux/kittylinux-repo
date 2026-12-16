@@ -9,7 +9,11 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Rebuild and re-sign even if every package version is published"
+        description: "Re-sign and re-upload the database even if every package version is published"
+        type: boolean
+        default: false
+      rebuild_kernel:
+        description: "Also rebuild the kernel (1 to 2 hours) even if its version is published"
         type: boolean
         default: false
 
@@ -29,6 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       publish: ${{ steps.compare.outputs.publish }}
+      kernel: ${{ steps.compare.outputs.kernel }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,6 +44,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HAS_KEY: ${{ secrets.KITTY_SIGNING_KEY != '' }}
           FORCE: ${{ inputs.force || false }}
+          REBUILD_KERNEL: ${{ inputs.rebuild_kernel || false }}
         run: |
           if [ "$HAS_KEY" != true ]; then
             echo "::notice::No signing key yet (secret KITTY_SIGNING_KEY). Nothing is published until it's added: see docs/signing.md in KittyLinux/kittylinux."
@@ -51,6 +57,12 @@ jobs:
           src/ci/expected-packages.sh > expected.txt
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | sort > published.txt || true
           missing=$(comm -23 expected.txt published.txt)
+          src/ci/expected-packages.sh --separate > separate.txt
+          if [ -n "$(comm -23 separate.txt published.txt)" ] || [ "$REBUILD_KERNEL" = true ]; then
+            echo "The kernel needs building."
+            echo "kernel=true" >> "$GITHUB_OUTPUT"
+            FORCE=true
+          fi
           if [ -n "$missing" ] || [ "$FORCE" = true ] || ! grep -qx kittylinux.db published.txt; then
             echo "To publish:"; echo "${missing:-(forced or first run)}"
             echo "publish=true" >> "$GITHUB_OUTPUT"
@@ -59,10 +71,42 @@ jobs:
             echo "publish=false" >> "$GITHUB_OUTPUT"
           fi
 
+  # The kernel is too big for the container job below: it needs the runner's big disk (/mnt) and
+  # takes 1 to 2 hours. The packages go to the publish job as an artifact, unsigned.
+  kernel:
+    name: Build the kernel (1-2 hours)
+    needs: check
+    if: needs.check.outputs.kernel == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo mkdir -p /mnt/kbuild && sudo chmod 777 /mnt/kbuild
+          df -h / /mnt
+      - uses: actions/checkout@v4
+        with:
+          repository: KittyLinux/kittylinux
+          path: src
+      - name: Build in a fresh Arch Linux container
+        run: |
+          docker run --rm -e SOURCE_DATE_EPOCH="$(git -C src log -1 --format=%ct)" \
+            -v "$PWD/src:/src" -v /mnt/kbuild:/build archlinux:base-devel /src/ci/build-kernel.sh linux-kitty
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel
+          path: /mnt/kbuild/out/*.pkg.tar.zst
+          compression-level: 0
+          retention-days: 3
+
   publish:
     name: Build, sign, upload
-    needs: check
-    if: needs.check.outputs.publish == 'true'
+    needs: [check, kernel]
+    # Runs when the kernel was built or didn't need building (not when its build failed)
+    if: >-
+      always() && needs.check.outputs.publish == 'true' &&
+      (needs.kernel.result == 'success' || needs.kernel.result == 'skipped')
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
@@ -77,6 +121,31 @@ jobs:
           useradd -m builder
           chown -R builder: src
           su builder -c "cd '$PWD/src' && git config --global --add safe.directory '$PWD/src' && ./ci/build-packages.sh"
+      - uses: actions/download-artifact@v4
+        if: needs.kernel.result == 'success'
+        with:
+          name: kernel
+          path: src/out/repo
+      - name: Reuse the published files of unchanged versions
+        # A version that's already published keeps its exact file (and the kernel isn't rebuilt every
+        # time), so its download URL never serves different bytes. Only new versions are uploaded.
+        working-directory: src
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+        run: |
+          git config --global --add safe.directory "$PWD"
+          ./ci/expected-packages.sh > expected.txt
+          gh release view "$TAG" -R "$R" --json assets --jq '.assets[].name' 2>/dev/null | sort > published.txt || true
+          comm -12 expected.txt published.txt > reuse.txt
+          for f in $(cat reuse.txt); do
+            rm -f "out/repo/$f"
+            gh release download "$TAG" -R "$R" -p "$f" -D out/repo
+          done
+          missing=$(cd out/repo && comm -23 ../../expected.txt <(ls *.pkg.tar.zst | sort))
+          [ -z "$missing" ] || { echo "::error::Not built and not published: $missing"; exit 1; }
+          echo "Reused $(wc -l < reuse.txt) published packages; new: $(comm -23 expected.txt published.txt | wc -l)"
       - name: Sign and check
         working-directory: src
         env:
@@ -94,10 +163,14 @@ jobs:
             gh release create "$TAG" -R "$R" --title "KittyLinux packages" --latest=false \
               --notes "The signed KittyLinux package repository. pacman reads it through kittylinux-mirrorlist; you don't need to download anything here by hand."
           fi
-          gh release upload "$TAG" -R "$R" --clobber *.pkg.tar.zst *.pkg.tar.zst.sig
+          gh release view "$TAG" -R "$R" --json assets --jq '.assets[].name' | sort > published.txt
+          for f in *.pkg.tar.zst; do
+            grep -qxF "$f" published.txt || gh release upload "$TAG" -R "$R" "$f"
+          done
+          gh release upload "$TAG" -R "$R" --clobber *.pkg.tar.zst.sig
           gh release upload "$TAG" -R "$R" --clobber kittylinux.db kittylinux.db.sig kittylinux.files kittylinux.files.sig
           # Remove package files the database no longer lists
-          ls > current.txt
+          ls | grep -vx published.txt > current.txt
           gh release view "$TAG" -R "$R" --json assets --jq '.assets[].name' | while read -r a; do
             grep -qxF "$a" current.txt || { echo "Removing old $a"; gh release delete-asset "$TAG" "$a" -R "$R" --yes; }
           done
