@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The kpm source: builds the community recipes (KittyLinux/kpm-packages), signs them and publishes them in the
+# release "kpm", for: pacman -S kpm/NAME. Scripts: KittyLinux/kittylinux ci/community.sh.
+name: Community packages
+
+on:
+  schedule:
+    - cron: "49 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: community
+  cancel-in-progress: false
+
+env:
+  TAG: kpm
+
+jobs:
+  # Runs recipes by strangers. It has no secrets and can't write anywhere.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    outputs:
+      publish: ${{ steps.compare.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: KittyLinux/kittylinux, path: src, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: KittyLinux/kpm-packages, path: recipes, persist-credentials: false }
+      - id: compare
+        name: Anything new?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          src/ci/community.sh expected recipes | cut -d' ' -f2- | sed 's/:/./g' | sort > expected.txt
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | grep '\.pkg\.tar\.zst$' | sort > have.txt || true
+          if cmp -s expected.txt have.txt; then echo "Everything is published."; else echo "publish=true" >> "$GITHUB_OUTPUT"; diff have.txt expected.txt || true; fi
+      - name: Build
+        if: steps.compare.outputs.publish == 'true'
+        run: mkdir -p new && src/ci/community.sh build recipes have.txt new
+      - uses: actions/upload-artifact@v4
+        if: steps.compare.outputs.publish == 'true'
+        with: { name: new, path: new/, compression-level: 0, retention-days: 3, if-no-files-found: ignore }
+
+  # Has the key, and never runs a recipe or installs what they made.
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    permissions:
+      contents: write
+    steps:
+      - run: pacman -Syu --noconfirm --needed git github-cli
+      - uses: actions/checkout@v4
+        with: { repository: KittyLinux/kittylinux, path: src, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: KittyLinux/kpm-packages, path: recipes, persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        continue-on-error: true         # nothing new was built, only something removed
+        with: { name: new, path: packages }
+      - name: Add the published packages that are still wanted, and check them all
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p packages
+          src/ci/community.sh expected recipes | cut -d' ' -f2- | while read -r f; do
+            [ -e "packages/$f" ] || gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$(echo "$f" | tr : .)" -O "packages/$f" 2>/dev/null || { rm -f "packages/$f"; echo "::warning::$f isn't there yet"; }
+          done
+          src/ci/community.sh check recipes packages
+          # GitHub changes ":" in file names, so use the changed name from the start
+          for f in packages/*:*; do [ -e "$f" ] && mv "$f" "$(echo "$f" | tr : .)"; done; true
+      - name: Sign and check
+        env:
+          KITTY_SIGNING_KEY: ${{ secrets.KITTY_SIGNING_KEY }}
+          KITTY_SIGNING_PASSPHRASE: ${{ secrets.KITTY_SIGNING_PASSPHRASE }}
+        run: NAME=kpm REPO="$PWD/packages" PUBLISH="$PWD/publish" src/ci/sign-repo.sh
+      - name: Upload (packages first, database last, old packages after that)
+        working-directory: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+        run: |
+          gh release view "$TAG" -R "$R" >/dev/null 2>&1 || gh release create "$TAG" -R "$R" --title "Community packages (kpm)" --latest=false \
+            --notes "Ready-built community packages for pacman: https://kittylinux.github.io/kittylinux/kpm.html. The recipes are in https://github.com/KittyLinux/kpm-packages."
+          gh release view "$TAG" -R "$R" --json assets --jq '.assets[].name' | sort > /tmp/there
+          for f in *.pkg.tar.zst; do grep -qxF "$f" /tmp/there || gh release upload "$TAG" -R "$R" "$f"; done
+          gh release upload "$TAG" -R "$R" --clobber *.pkg.tar.zst.sig
+          gh release upload "$TAG" -R "$R" --clobber kpm.db kpm.db.sig kpm.files kpm.files.sig
+          sleep 90      # downloads with the old list finish first
+          ls > /tmp/now
+          while read -r a; do grep -qxF "$a" /tmp/now || gh release delete-asset "$TAG" "$a" -R "$R" --yes; done < /tmp/there
